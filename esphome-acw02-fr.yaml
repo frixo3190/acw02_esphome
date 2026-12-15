@@ -117,3 +117,7 @@ acw02:
 #   - interval: 60s
 #     then:
 #       - lambda: "ESP_LOGD(\"keepalive\", \"ping\");"
+sensor:
+  - platform: uptime
+    name: "Uptime"
+    update_interval: 60s
