@@ -3,8 +3,6 @@
 #include "esphome/core/helpers.h"
 
 #include <cinttypes>
-#include <cmath>
-#include <cstdlib>
 
 #ifdef CONFIG_IDF_TARGET_ESP32C6
 #include "driver/gpio.h"
@@ -167,6 +165,13 @@ namespace esphome {
         // Remove processed bytes from rx_buffer_
         if (offset > 0)
           rx_buffer_.erase(rx_buffer_.begin(), rx_buffer_.begin() + offset);
+      }
+
+      while (state_synced_ && !pending_commands_.empty()) {
+        const auto command = pending_commands_.front();
+        pending_commands_.pop_front();
+
+        mqtt_callback(command.topic, command.payload);
       }
 
       check_timeout_retry();
@@ -1112,17 +1117,17 @@ namespace esphome {
       std::string cmd = topic.substr(topic.find_last_of('/') + 1);
       if (topic.find("/cmd_ac/") != std::string::npos) {
         ESP_LOGW(TAG, "mqtt_callback cmd type cmd_ac !");
-        // Guard: after boot the internal state holds defaults (power off / cool).
-        // Every AC command rebuilds a FULL frame from that state, so applying a
-        // command before the real state is read would switch the AC off.
-        if (!state_synced_) {
-          ESP_LOGE(TAG, "Command '%s'='%s' ignored: AC state not synchronized yet", cmd.c_str(), payload.c_str());
-          if (millis() - last_sync_request_ms_ > 2000) {
-            last_sync_request_ms_ = millis();
-            send_static_command_basic(get_status_frame_);
-          }
+      }
+
+      if (!state_synced_ && topic.find("/cmd_ac/") != std::string::npos) {
+        if (pending_commands_.size() >= 8) {
+          ESP_LOGW(TAG, "Pending command queue is full");
           return;
         }
+
+        pending_commands_.push_back({topic, payload});
+        ESP_LOGD(TAG, "Command queued: waiting for initial AC state");
+        return;
       }
 
       //calc start fingerprint
@@ -1150,16 +1155,10 @@ namespace esphome {
         tmp_send_cmd = true;
       } else if (cmd == "fan") {
         tmp_send_cmd = set_fan(payload);
-      } else if (cmd == "temp_c" || cmd == "temp_f") {
-        // strtof instead of std::stof: exceptions are disabled on ESP-IDF, so
-        // std::stof on an invalid payload would call abort() and reboot the ESP.
-        char *end = nullptr;
-        const float value = std::strtof(payload.c_str(), &end);
-        if (payload.empty() || end == payload.c_str() || std::isnan(value) || std::isinf(value)) {
-          ESP_LOGE(TAG, "Invalid %s payload ignored: '%s'", cmd.c_str(), payload.c_str());
-          return;
-        }
-        tmp_send_cmd = (cmd == "temp_c") ? set_temperature_c(value) : set_temperature_f(value);
+      } else if (cmd == "temp_c") {
+        tmp_send_cmd = set_temperature_c(std::stof(payload));
+      } else if (cmd == "temp_f") {
+        tmp_send_cmd = set_temperature_f(std::stof(payload));
       } else if (cmd == "eco") {
         tmp_send_cmd = set_eco(payload == "on");
       } else if (cmd == "night") {
@@ -3792,10 +3791,6 @@ namespace esphome {
       if (f.size() != 34 || f[0] != 0x7A || f[1] != 0x7A) {
         return;
       }
-      if (!state_synced_) {
-        state_synced_ = true;
-        ESP_LOGE(TAG, "AC state synchronized after boot: commands now accepted");
-      }
       ESP_LOGW(TAG, "decode_state =====>>>> AC frame start !");
 
       bool previous_power_on = power_on_;
@@ -3982,6 +3977,10 @@ namespace esphome {
             }
         }
       }
+      if (!state_synced_) {
+        state_synced_ = true;
+        ESP_LOGD(TAG, "Initial AC state synchronized");
+      }
       ESP_LOGW(TAG, "decode_state =====>>>> AC frame end !");
     }
 
@@ -4006,20 +4005,6 @@ namespace esphome {
     }
 
     void ACW02::publish_async(const std::string &topic, const std::string &payload, int qos, bool retain) {
-      // State topics: only the latest value matters. If a message for the same topic is
-      // still waiting (e.g. MQTT disconnected), replace it instead of piling up copies
-      // (~2 KB each for /state). Discovery topics are excluded: "recreate" deliberately
-      // publishes an empty payload then the new config on the same topic.
-      if (topic.rfind("homeassistant/", 0) != 0) {
-        for (auto &entry : mqtt_publish_queue_) {
-          if (entry.topic == topic) {
-            entry.payload = payload;
-            entry.qos = qos;
-            entry.retain = retain;
-            return;
-          }
-        }
-      }
       if (mqtt_publish_queue_.size() >= 128) {
         mqtt_publish_queue_.pop_front();
       }
